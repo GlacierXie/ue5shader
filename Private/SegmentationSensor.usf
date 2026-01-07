@@ -1,0 +1,137 @@
+
+#include "Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+#include "DeferredShadingCommon.ush"
+
+struct FSegmentationPassVSToPS
+{
+	float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+
+	#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+		float3 PixelPositionExcludingWPO : TEXCOORD7;
+	#endif
+};
+
+#define FVertexOutput FSegmentationPassVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#if VERTEXSHADER
+void MainVertexShader(
+	FVertexFactoryInput Input,
+	out FVertexOutput Output 
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+#if INSTANCED_STEREO
+	, out uint ViewportIndex : SV_ViewPortArrayIndex
+#endif
+	)
+{
+#if INSTANCED_STEREO
+	const uint EyeIndex = GetEyeIndexFromVF(Input);
+	ViewportIndex = EyeIndex;
+#endif
+	ResolvedView = ResolveViewFromVF(Input);
+	
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	float4 WorldPositionExcludingWPO = WorldPos;
+
+	float3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+
+	// Isolate instructions used for world position offset
+	// As these cause the optimizer to generate different position calculating instructions in each pass, resulting in self-z-fighting.
+	// This is only necessary for shaders used in passes that have depth testing enabled.
+	{
+		WorldPos.xyz += GetMaterialWorldPositionOffset(VertexParameters);
+	}
+
+	{
+		float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos);
+		Output.Position = INVARIANT(mul(RasterizedWorldPosition, ResolvedView.TranslatedWorldToClip));
+	}
+
+	#if XBOXONE_BIAS_HACK
+		// XB1 needs a bias in the opposite direction to fix FORT-40853
+		// XBOXONE_BIAS_HACK is defined only in a custom node in a particular material
+		// This should be removed with a future shader compiler update
+		Output.Position.z -= 0.0001 * Output.Position.w;
+	#endif
+
+	#if USE_GLOBAL_CLIP_PLANE
+		OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1));
+	#endif
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+
+#if INSTANCED_STEREO
+	Output.Interps.EyeIndex = EyeIndex;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.PixelPositionExcludingWPO = WorldPositionExcludingWPO.xyz;
+#endif	
+}
+#endif // VERTEXSHADER
+
+
+#if PIXELSHADER
+void MainPixelShader(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	, float3 PixelPositionExcludingWPO : TEXCOORD7
+#endif
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative
+	, out float4 SegInfo : SV_Target0
+#if MATERIALBLENDING_MASKED_USING_COVERAGE
+	, out uint OutCoverage : SV_Coverage
+#endif
+	)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Input.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+
+	// Manual clipping here (alpha-test, etc)
+	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Input, SvPosition);
+	FPixelMaterialInputs PixelMaterialInputs;
+
+	#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+		float4 ScreenPosition = SvPositionToResolvedScreenPosition(SvPosition);
+		float3 TranslatedWorldPosition = SvPositionToResolvedTranslatedWorld(SvPosition);
+		CalcMaterialParametersEx(MaterialParameters, PixelMaterialInputs, SvPosition, ScreenPosition, bIsFrontFace, TranslatedWorldPosition, PixelPositionExcludingWPO);	
+	#else
+		CalcMaterialParameters(MaterialParameters, PixelMaterialInputs, SvPosition, bIsFrontFace);
+	#endif
+
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	ApplyPixelDepthOffsetToMaterialParameters(MaterialParameters, PixelMaterialInputs, OutDepth);
+#endif
+
+#if MATERIALBLENDING_MASKED_USING_COVERAGE
+	OutCoverage = DiscardMaterialWithPixelCoverage(MaterialParameters, PixelMaterialInputs);
+#endif
+
+	FPrimitiveSceneData PrimitiveData = GetPrimitiveData(MaterialParameters);
+    uint ActorID = (uint)PrimitiveData.CustomPrimitiveData[0].x;
+	uint ActorLabel = (uint)PrimitiveData.CustomPrimitiveData[0].y;
+    uint ActorTag = (uint)PrimitiveData.CustomPrimitiveData[0].z;
+
+	SegInfo.r = ActorLabel / 255.0f;
+  	SegInfo.g = ((ActorID & 0x00ff) >> 0) / 255.0f;
+  	SegInfo.b = ((ActorID & 0xff00) >> 8) / 255.0f;
+	SegInfo.a = ActorTag / 255.0f;
+
+	// SegInfo.r = 1.0f;
+	// SegInfo.g = 0.0f;
+	// SegInfo.b = 0.0f;
+	// SegInfo.a = 1;
+}
+#endif // PIXELSHADER
